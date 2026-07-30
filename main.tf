@@ -1,7 +1,8 @@
 terraform {
   required_providers {
     yandex = {
-      source = "yandex-cloud/yandex"
+      source = "yandex-cloud/yandex",
+      version = ">= 0.90.0"
     }
 
     datadog = {
@@ -83,30 +84,148 @@ resource "yandex_compute_instance" "blog_web" {
 }
 
 
-resource "datadog_synthetics_test" "blog_check" {
-  count = 2
-  type    = "api"
-  name = "Fastify Blog health check $Server-${count.index + 1} (Terraform)"
-  status  = "live"
+# resource "datadog_synthetics_test" "blog_check" {
+#   count = 2
+#   type    = "api"
+#   name = "Fastify Blog health check $Server-${count.index + 1} (Terraform)"
+#   status  = "live"
 
-request_definition {
-    method = "GET"
-    url    = "http://${yandex_compute_instance.blog_web[count.index].network_interface.0.nat_ip_address}:8080"
+# request_definition {
+#     method = "GET"
+#     url    = "http://${yandex_compute_instance.blog_web[count.index].network_interface.0.nat_ip_address}:8080"
+#   }
+
+
+#   # Локации, откуда Datadog будет проверять сайт (Европа)
+#   locations = ["aws:eu-central-1"]
+
+#   # Самое главное: правило проверки статус-кода 200
+#   assertion {
+#     type     = "statusCode"
+#     operator = "is"
+#     target   = "200"
+#   }
+
+#   options_list {
+#     tick_every = 60 # Проверять каждую минуту
+
+#     retry {
+#       count    = 2
+#       interval = 300
+#     }
+#   }
+
+#   message = "Сервер в Yandex Cloud упал или не отдает 200!"
+
+#   # Важно: ждём, пока ВМ точно будут созданы
+#   depends_on = [yandex_compute_instance.blog_web]
+# }
+
+
+
+
+# Бэкенд-группа для балансировщика: добавляем оба сервера
+# resource "yandex_lb_backend_group" "blog_bg" {
+#   name = "blog-bg"
+
+#   backend {
+#     name = "web-backends"
+#     # Подтягиваем target_group_id у каждого сервера
+#     target_groups = [
+#       for inst in yandex_compute_instance.blog_web : inst.target_group_id
+#     ]
+
+#     healthcheck {
+#       tcp_healthcheck {
+#         port = 8080  # Важно: у твоего Fastify приложение на 8080
+#       }
+#       unhealthy_threshold = 2
+#       healthy_threshold   = 2
+#     }
+#   }
+# }
+
+
+
+resource "yandex_lb_target_group" "blog_tg" {
+  name = "blog-target-group"
+
+  # Пока пустой — заполним чуть позже
+  dynamic "target" {
+  for_each = yandex_compute_instance.blog_web
+  content {
+    address   = target.value.network_interface[0].ip_address
+    subnet_id = target.value.network_interface[0].subnet_id
+  }
+}
+}
+
+# 2. Network Load Balancer — твой балансировщик
+resource "yandex_lb_network_load_balancer" "blog_lb" {
+  name = "blog-lb"
+
+  listener {
+    name = "http-listener"
+    port = 80
+    protocol = "tcp"
+    target_port = 8080
+
+    # Обязательно: без этого у балансировщика не будет публичного IP
+    external_address_spec {
+      ip_version = "ipv4"
+    }
   }
 
+  # ЕДИНСТВЕННЫЙ правильный блок для NLB: attached_target_group
+  attached_target_group {
+    target_group_id = yandex_lb_target_group.blog_tg.id
 
-  # Локации, откуда Datadog будет проверять сайт (Европа)
+    healthcheck {
+      name = "tcp-healthcheck"
+      tcp_options {
+        port = 8080
+      }
+      interval             = 2
+      timeout              = 1
+      healthy_threshold    = 2
+      unhealthy_threshold  = 2
+    }
+  }
+}
+
+# Синтетический тест уже НЕ на отдельные сервера, а на балансировщик
+locals {
+  # Сначала собираем все адреса: слушатель → external_address_spec (set) → address
+  all_lb_addresses = flatten([
+    for l in yandex_lb_network_load_balancer.blog_lb.listener : [
+      for e in l.external_address_spec : e.address
+    ]
+  ])
+
+  # Теперь берём единственный адрес (у тебя один listener и один адрес)
+  lb_public_ip = one(local.all_lb_addresses)
+}
+
+resource "datadog_synthetics_test" "blog_check_lb" {
+  type   = "api"
+  name   = "Fastify Blog health check via Load Balancer (Terraform)"
+  status = "live"
+
+  request_definition {
+    method = "GET"
+    url    = "http://${local.lb_public_ip}:80"
+  }
+
   locations = ["aws:eu-central-1"]
 
-  # Самое главное: правило проверки статус-кода 200
   assertion {
     type     = "statusCode"
     operator = "is"
-    target   = "200"
+    target   = 200
   }
 
   options_list {
-    tick_every = 60 # Проверять каждую минуту
+    tick_every = 60
 
     retry {
       count    = 2
@@ -114,8 +233,8 @@ request_definition {
     }
   }
 
-  message = "Сервер в Yandex Cloud упал или не отдает 200!"
+  message = "Load Balancer не отдаёт 200 OK!"
 
-  # Важно: ждём, пока ВМ точно будут созданы
-  depends_on = [yandex_compute_instance.blog_web]
+  depends_on = [yandex_lb_network_load_balancer.blog_lb]
 }
+
